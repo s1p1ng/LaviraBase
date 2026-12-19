@@ -40,13 +40,21 @@ from vlnce_baselines.utils.constant import base_classes, map_channels
 from .utils.api import LaViRA_API
 from .utils.depth_utils import get_world_xz_from_pixel
 from .utils.visualization import LaViRAVisualizer
+from .planner import PlannerRuntime, PlannerSettings
 
 import warnings
 
 warnings.filterwarnings('ignore')
  
 class VLMReasoningAgent:
-    def __init__(self, visualizer: LaViRAVisualizer):
+    def __init__(
+        self,
+        visualizer: LaViRAVisualizer,
+        todo_list_memory: bool = False,
+        second_chance_backtrack: bool = False,
+        max_todo_items: int = 12,
+        max_retries: int = 2,
+    ):
         va_api_key = os.getenv('VA_API_KEY', None)
         va_base_url = os.getenv("VA_BASE_URL", None)
         va_model_name = os.getenv('VA_MODEL_NAME', 'Qwen/Qwen2.5-VL-32B-Instruct')
@@ -64,6 +72,13 @@ class VLMReasoningAgent:
         )
         self.model.eval()
         self.visualizer = visualizer
+        self.planner_settings = PlannerSettings(
+            todo_list_memory=bool(todo_list_memory),
+            second_chance_backtrack=bool(second_chance_backtrack),
+            max_todo_items=max_todo_items,
+            max_retries=max_retries,
+        )
+        self.planner = PlannerRuntime(self.planner_settings)
 
 
     def img_to_base64(self, img: Image.Image) -> str:
@@ -72,12 +87,76 @@ class VLMReasoningAgent:
         img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
         return img_base64
 
+    def _append_todo_guidance(self, prompt):
+        if not self.planner_settings.todo_list_memory:
+            return prompt
+        return prompt + LA_TODO_UPDATE_GUIDANCE.format(
+            todo_list=self.planner.format_todo()
+        )
+
+    def generate_todo_list(self, instruction):
+        """Generate the initial high-level TODO memory for this episode."""
+        prompt = LA_TODO_GENERATOR_PROMPT.format(
+            instruction=instruction,
+            max_items=self.planner_settings.max_todo_items,
+        )
+        messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+
+        def generate_retry(_attempt):
+            return self.model.generate(
+                messages=messages,
+                max_new_tokens=1024,
+                temperature=0.0,
+                use_la=True,
+            )
+
+        output = generate_retry(0)
+        plan = self.planner.build_initial_plan(
+            output, instruction, generate=generate_retry
+        )
+        logger.info(
+            "Language planner TODO initialized (valid=%s, error=%s, retries=%d): %s",
+            plan.valid,
+            plan.error or "none",
+            self.planner.last_retries,
+            self.planner.todo_list,
+        )
+        return plan
+
+    def _append_target_record(self, content, target, label):
+        if 'init_image' in target:
+            content.append({"type": "image_url", "image_url": {
+                "url": "data:image/png;base64," + self.img_to_base64(target['init_image'])
+            }})
+            content.append({"type": "text", "text": label + " arrival view"})
+        if 'turn_action' in target:
+            content.append({"type": "text", "text": "Action taken: " + str(target['turn_action'])})
+        elif target.get('direction_decision'):
+            content.append({
+                "type": "text",
+                "text": "Direction taken: " + str(target['direction_decision'])
+            })
+        if 'dir_image' in target:
+            content.append({"type": "image_url", "image_url": {
+                "url": "data:image/png;base64," + self.img_to_base64(target['dir_image'])
+            }})
+            content.append({"type": "text", "text": label + " view after turning"})
+        if 'description' in target:
+            content.append({"type": "text", "text": "Target attempted: " + str(target['description'])})
+
+    def set_backtrack_context(self, target_waypoint, failed_path):
+        return self.planner.set_backtrack_context(target_waypoint, failed_path)
+
+    def clear_backtrack_context(self):
+        self.planner.clear_backtrack_context()
+
     def navigate_or_backtrack(self, instruction, visited_targets):
         """
         Use Language Action Model to analyze instruction + history + 4-dir images，decide where to nav or backtrack
         return LA：navigate to [left, right, forward, behind] / backtrack to <waypoint_id>
         """
-
+        if self.planner_settings.todo_list_memory and self.planner.todo_list is None:
+            self.generate_todo_list(instruction)
         panorama_images = visited_targets[-1]['panorama_frames'] if visited_targets else []
 
         # History：[init image] -> "turn xxx" -> [dir image] -> "go to xxx" -> [arrival image] -> ...
@@ -127,6 +206,10 @@ class VLMReasoningAgent:
         # Backtrack check
         num_waypoints = len([t for t in visited_targets[:-1] if 'description' in t])
         should_consider_backtrack = 1
+        backtrack_ids = [
+            i for i, target in enumerate(visited_targets[:-1])
+            if 'description' in target
+        ]
 
         # Prompt construction based on whether backtrack or not
         content = [{"type": "text", "text": f"Navigation Task: \"{instruction}\"\n\nNavigation History:"}]
@@ -134,31 +217,82 @@ class VLMReasoningAgent:
         content.append({"type": "text", "text": "\nCurrent 4-directional views:"})
         content.extend(current_views)
 
-        if should_consider_backtrack and num_waypoints > 0:
-            waypoint_list = ""
-            for i, target in enumerate(visited_targets[:-1]):
-                if 'description' in target:
-                    waypoint_list += f"  - Waypoint {i}: {target['description']}\n"
-
-            prompt = LA_PROMPT_BACKTRACK.format(waypoint_list=waypoint_list)
+        replan_context = self.planner.take_backtrack_context()
+        if replan_context is not None:
+            target_id = replan_context["target_waypoint"]
+            anchor = visited_targets[target_id] if 0 <= target_id < len(visited_targets) else {}
+            previous_action = anchor.get('direction_decision', 'unknown')
+            content.append({
+                "type": "text",
+                "text": "\nAbandoned path after the previous decision from this waypoint:",
+            })
+            for failed_index, failed_target in enumerate(replan_context["failed_path"]):
+                self._append_target_record(
+                    content,
+                    failed_target,
+                    "Abandoned path step {}".format(failed_index + 1),
+                )
+            prompt = LA_PROMPT_BACKTRACK_REPLAN.format(
+                instruction=instruction,
+                previous_action=previous_action,
+            )
+            prompt = self._append_todo_guidance(prompt)
         else:
-            prompt = LA_PROMPT_NO_BACKTRACK
+            if should_consider_backtrack and num_waypoints > 0:
+                waypoint_list = ""
+                for i, target in enumerate(visited_targets[:-1]):
+                    if 'description' in target:
+                        waypoint_list += f"  - Waypoint {i}: {target['description']}\n"
+                prompt = LA_PROMPT_BACKTRACK.format(waypoint_list=waypoint_list)
+            else:
+                prompt = LA_PROMPT_NO_BACKTRACK
+            prompt = self._append_todo_guidance(prompt)
 
         logger.info(prompt)
 
         content.append({"type": "text", "text": prompt})
 
         messages = [{"role": "user", "content": content}]
+        temperature = 0.0 if self.planner_settings.structured else 0.7
 
         output_text = self.model.generate(
             messages=messages,
             max_new_tokens=8192,
-            temperature=0.7,
+            temperature=temperature,
             use_la=True
         )
 
         logger.info('LA-response:')
         logger.info(f"{output_text}")
+
+        if self.planner_settings.structured:
+            def generate_retry(attempt):
+                logger.info("Language planner retry %d.", attempt)
+                return self.model.generate(
+                    messages=messages,
+                    max_new_tokens=8192,
+                    temperature=0.0,
+                    use_la=True,
+                )
+
+            decision = self.planner.decide(
+                output_text,
+                generate=generate_retry,
+                allowed_directions=('forward', 'left', 'right', 'behind'),
+                backtrack_ids=() if replan_context is not None else backtrack_ids,
+            )
+            if decision.valid:
+                if self.planner_settings.todo_list_memory:
+                    logger.info("Updated TODO memory: %s", self.planner.todo_list)
+            else:
+                logger.warning(
+                    "Language planner rejected LA output after %d retries: %s",
+                    self.planner.last_retries,
+                    decision.error,
+                )
+            return decision.to_dict()
+
+        # Official baseline path. Behaviours above are opt-in through PLANNER.
         json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
 
         # Json parse
@@ -264,6 +398,11 @@ class VLMReasoningAgent:
                                       width=width, height=height,
                                       visited_targets_str=visited_targets_str,
                                       progress_info=progress_info)
+            if self.planner_settings.todo_list_memory:
+                prompt += (
+                    "\n\nHigh-level TODO memory (read-only context; do not rewrite it here):\n"
+                    + self.planner.format_todo()
+                )
             logger.info(prompt)
             content.append({
                 "type": "text",
@@ -419,7 +558,7 @@ class VLMReasoningAgent:
 
     def reset(self):
         # self.model.reset_stats()
-        pass
+        self.planner.reset()
 
 
 
@@ -469,7 +608,16 @@ class LaViRA(BaseTrainer):
 
         # Distance thresholds for target management (in map units)
         self.target_reached_threshold = getattr(config, 'TARGET_REACHED_THRESHOLD', 15.0)
-        self.agent = VLMReasoningAgent(self.visualizer)
+        planner_config = getattr(config, 'PLANNER', None)
+        self.agent = VLMReasoningAgent(
+            self.visualizer,
+            todo_list_memory=getattr(planner_config, 'TODO_LIST_MEMORY', False),
+            second_chance_backtrack=getattr(
+                planner_config, 'SECOND_CHANCE_BACKTRACK', False
+            ),
+            max_todo_items=getattr(planner_config, 'MAX_TODO_ITEMS', 12),
+            max_retries=getattr(planner_config, 'MAX_RETRIES', 2),
+        )
 
     def _set_eval_config(self) -> None:
         self.config.defrost()
@@ -905,6 +1053,7 @@ class LaViRA(BaseTrainer):
         current_pose = full_pose[0] if full_pose is not None else None
 
         target_map_x, target_map_y = None, None
+        backtracking_to = None
 
         max_steps_to_target = 30  # Renavigate after 30 steps
         target_set_step = None  # Record the steps after target set
@@ -959,6 +1108,9 @@ class LaViRA(BaseTrainer):
                     if steps_since_target_set >= max_steps_to_target:
                         # logger.info(f"Target timeout: {steps_since_target_set} steps since target set, exceeding {max_steps_to_target} limit.")
 
+                        if backtracking_to is not None:
+                            self.agent.clear_backtrack_context()
+                            backtracking_to = None
                         if len(self.visited_targets) > 0:
                             self.visited_targets.pop()
 
@@ -994,6 +1146,7 @@ class LaViRA(BaseTrainer):
                         navigate_or_not = False
                         target_map_x, target_map_y = None, None
                         target_set_step = None
+                        backtracking_to = None
                         # logger.info("Reset navigation state - target reached.")
 
                 # Step 1: No target and haven't got the panorama -> turn around first
@@ -1029,11 +1182,21 @@ class LaViRA(BaseTrainer):
 
                     if decision.get('action', 'NAVIGATE') == 'BACKTRACK':
                         target_waypoint_id = decision.get('waypoint', 0)
-                        if isinstance(target_waypoint_id, int) and target_waypoint_id < len(self.visited_targets) - 1:
+                        if (
+                            isinstance(target_waypoint_id, int)
+                            and 0 <= target_waypoint_id < len(self.visited_targets) - 1
+                        ):
+                            if self.agent.planner_settings.second_chance_backtrack:
+                                self.agent.set_backtrack_context(
+                                    target_waypoint_id,
+                                    self.visited_targets[target_waypoint_id + 1:],
+                                )
                             target_map_x, target_map_y = self.visited_targets[target_waypoint_id]['world_coords']
                             self.visited_targets.pop()  # remove unfinished waypoint
                             # (f"Backtracking to waypoint {target_waypoint_id} at ({target_map_x}, {target_map_y})")
                             self.visited_targets = self.visited_targets[:target_waypoint_id + 1]
+                            backtracking_to = target_waypoint_id
+                            going_to_stop = False
                         else:
                             # logger.info("Invalid waypoint ID for backtrack, continuing with navigation")
                             decision['action'] = 'NAVIGATE'

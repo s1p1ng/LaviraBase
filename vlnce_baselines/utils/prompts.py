@@ -73,3 +73,72 @@ Guidelines:
 - Target description should be specific and clear
 - Consider the instruction completion progress based on visited targets
 - Use the progress analysis to inform your decision"""
+
+
+LA_TODO_GENERATOR_PROMPT = """You are the high-level planner for a navigation robot.
+
+Instruction: "{instruction}"
+
+Create a short ordered checklist of concrete subgoals needed to complete the instruction.
+Use at most {max_items} items. Every item must start as pending.
+Do not claim that anything has already been observed.
+
+Return ONLY this JSON object:
+{{
+    "todos": [
+        {{"content": "<short, verifiable subgoal>", "status": "pending"}}
+    ]
+}}
+"""
+
+
+LA_TODO_UPDATE_GUIDANCE = """
+
+Current TODO plan:
+{todo_list}
+
+Before selecting the action, review the plan against the observations and include
+"todo_updates" in the same JSON response. Use only these operations:
+- Mark an item completed only when you can give a concrete observed result:
+  {{"index": 0, "status": "completed", "result": "<visual evidence>"}}
+- Return an item to pending:
+  {{"index": 0, "status": "pending"}}
+- Rewrite a pending item:
+  {{"op": "rewrite", "index": 0, "content": "<refined subgoal>"}}
+- Add a newly discovered subgoal:
+  {{"op": "add", "content": "<new subgoal>", "status": "pending"}}
+- Insert or remove an item:
+  {{"op": "insert", "index": 0, "content": "<subgoal>"}}
+  {{"op": "remove", "index": 0}}
+
+Use [] when no edit is needed. A completion without a concrete result will be
+rejected. TODO status never overrides the instruction when choosing the action.
+"""
+
+
+LA_PROMPT_BACKTRACK_REPLAN = """You have physically returned to a previous waypoint for a
+second-chance language-planning decision.
+
+Instruction: "{instruction}"
+
+The previous choice from this waypoint was: {previous_action}
+The path taken after that choice did not make progress and has now been abandoned.
+Its images and navigation records are included below.
+
+Current 4-directional views at this waypoint are also included. Re-evaluate the
+failed path and the current views, then choose the best next direction:
+1. navigate to forward - continue straight ahead
+2. navigate to left - turn left and go forward
+3. navigate to right - turn right and go forward
+4. navigate to behind - turn around and go forward
+
+Do not repeat the previous failed direction unless the new observations clearly
+show that it is now the only reasonable option.
+
+Response format (JSON):
+{{
+    "progress_analysis": "<what the failed path teaches us>",
+    "reasoning": "<why the new direction is preferable>",
+    "action": "navigate to forward|left|right|behind"
+}}
+"""

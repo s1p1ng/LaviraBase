@@ -59,6 +59,17 @@ _C.EVAL.USE_CKPT_CONFIG = True
 _C.EVAL.EPISODE_COUNT = 5000
 _C.EVAL.SAVE_RESULTS = True
 
+# -----------------------------------------------------------------------------
+# LANGUAGE PLANNER CONFIG
+# -----------------------------------------------------------------------------
+# Both extensions are opt-in so the official LaViRA baseline can still be run
+# unchanged and compared against the improved planner.
+_C.PLANNER = CN()
+_C.PLANNER.TODO_LIST_MEMORY = False
+_C.PLANNER.SECOND_CHANCE_BACKTRACK = False
+_C.PLANNER.MAX_TODO_ITEMS = 12
+_C.PLANNER.MAX_RETRIES = 2
+
 
 def purge_keys(config: CN, keys: List[str]) -> None:
     for k in keys:

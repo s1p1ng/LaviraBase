@@ -223,6 +223,13 @@ bash eval_scripts/r2r.sh
 
 On a server equipped with an NVIDIA RTX 4090 GPU using 20 parallel processes, evaluation on the OpenNav-100 episodes completes in approximately 30 minutes.
 
+### Language planner extensions
+
+The local language-planning extension adds opt-in TODO-list memory and
+second-chance backtrack replanning while keeping both features disabled by
+default. See [`vlnce_baselines/planner/README.md`](vlnce_baselines/planner/README.md)
+for the ablation switches, responsibility boundary, and offline tests.
+
 ## Simple Visualization
 Set in[`lavira_main.py` Line 463](https://github.com/NJU-R-L-Group-Embodied-Lab/lavira-code/blob/main/vlnce_baselines/lavira_main.py#L463)：
 
