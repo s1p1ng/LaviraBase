@@ -94,6 +94,10 @@ def run_exp(exp_name: str, exp_config: str,
     
     # dataset split, start multi-processes
     num_devices = torch.cuda.device_count()
+    if nprocesses < 1:
+        raise ValueError("nprocesses must be positive")
+    if num_devices < 1:
+        raise RuntimeError("Habitat evaluation requires a configured CUDA device")
     print(f'num devices: {num_devices}, num processes: {nprocesses}')
 
     # episode_ids = list(llm_reply_dataset.keys())
@@ -139,6 +143,8 @@ def run_exp(exp_name: str, exp_config: str,
         print(f"Process {i}: GPU {device_num}, {len(ep_ids)} episodes")
     
     print(f"Actually starting {len(configs)} processes")
+    if not configs:
+        raise RuntimeError("No episodes selected; no evaluation was performed")
     
     pool = Pool(processes=len(configs))
     try:
@@ -158,14 +164,14 @@ def run_exp(exp_name: str, exp_config: str,
         print(f"Multiprocessing completed in {total_time:.0f}s")
         print(f"Successful workers: {successful}/{len(results)}")
         if failed > 0:
-            print(f"Failed workers: {failed}")
+            raise RuntimeError("{} worker(s) failed; refusing a partial aggregate".format(failed))
             
     except Exception as e:
         print(f"Error occurred: {e}")
         pool.terminate()
         pool.join()
         print("All processes terminated")
-        return
+        raise
     fns = glob.glob(config.CHECKPOINT_FOLDER + '/stats_ep_ckpt_*.json')
     summary = {}
     for fn in fns:

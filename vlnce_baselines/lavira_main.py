@@ -37,10 +37,12 @@ from vlnce_baselines.common.env_utils import construct_envs
 from vlnce_baselines.common.utils import get_device
 from vlnce_baselines.map.semantic_prediction import GroundedSAM
 from vlnce_baselines.utils.constant import base_classes, map_channels
-from .utils.api import LaViRA_API
+from .utils.api import LaViRA_API, ModelAPIError
 from .utils.depth_utils import get_world_xz_from_pixel
 from .utils.visualization import LaViRAVisualizer
-from .planner import PlannerRuntime, PlannerSettings
+from .planner import PlannerDecisionError, PlannerRuntime, PlannerSettings
+from .planner.context import ordered_panorama_frames
+from .planner.visual_response import parse_visual_response
 
 import warnings
 
@@ -54,6 +56,9 @@ class VLMReasoningAgent:
         second_chance_backtrack: bool = False,
         max_todo_items: int = 12,
         max_retries: int = 2,
+        strict_decisions: bool = False,
+        la_temperature: float = 0.7,
+        max_backtrack_records: int = 8,
     ):
         va_api_key = os.getenv('VA_API_KEY', None)
         va_base_url = os.getenv("VA_BASE_URL", None)
@@ -73,10 +78,13 @@ class VLMReasoningAgent:
         self.model.eval()
         self.visualizer = visualizer
         self.planner_settings = PlannerSettings(
-            todo_list_memory=bool(todo_list_memory),
-            second_chance_backtrack=bool(second_chance_backtrack),
+            todo_list_memory=todo_list_memory,
+            second_chance_backtrack=second_chance_backtrack,
             max_todo_items=max_todo_items,
             max_retries=max_retries,
+            strict_decisions=strict_decisions,
+            la_temperature=la_temperature,
+            max_backtrack_records=max_backtrack_records,
         )
         self.planner = PlannerRuntime(self.planner_settings)
 
@@ -144,8 +152,11 @@ class VLMReasoningAgent:
         if 'description' in target:
             content.append({"type": "text", "text": "Target attempted: " + str(target['description'])})
 
-    def set_backtrack_context(self, target_waypoint, failed_path):
-        return self.planner.set_backtrack_context(target_waypoint, failed_path)
+    def set_backtrack_context(self, target_waypoint, failed_path, previous_action="unknown"):
+        return self.planner.set_backtrack_context(target_waypoint, failed_path, previous_action)
+
+    def mark_backtrack_arrived(self, waypoint):
+        return self.planner.mark_backtrack_arrived(waypoint)
 
     def clear_backtrack_context(self):
         self.planner.clear_backtrack_context()
@@ -155,9 +166,13 @@ class VLMReasoningAgent:
         Use Language Action Model to analyze instruction + history + 4-dir images，decide where to nav or backtrack
         return LA：navigate to [left, right, forward, behind] / backtrack to <waypoint_id>
         """
+        panorama_images = visited_targets[-1]['panorama_frames'] if visited_targets else []
+        if self.planner_settings.structured:
+            panorama_images = ordered_panorama_frames(panorama_images)
+            visited_targets[-1]['panorama_frames'] = panorama_images
         if self.planner_settings.todo_list_memory and self.planner.todo_list is None:
             self.generate_todo_list(instruction)
-        panorama_images = visited_targets[-1]['panorama_frames'] if visited_targets else []
+        replan_context = self.planner.take_backtrack_context()
 
         # History：[init image] -> "turn xxx" -> [dir image] -> "go to xxx" -> [arrival image] -> ...
         history_content = []
@@ -167,6 +182,10 @@ class VLMReasoningAgent:
                 history_content.append({"type": "image_url", "image_url": {
                     "url": f"data:image/png;base64,{self.img_to_base64(target['init_image'])}"}})
                 history_content.append({"type": "text", "text": f"Waypoint {i}: Initial view"})
+
+            if replan_context is not None and i == replan_context['target_waypoint']:
+                # This outgoing action belongs to the failed branch, not the new history.
+                continue
 
             if 'turn_action' in target:
                 history_content.append({"type": "text", "text": f"Action: {target['turn_action']}"})
@@ -217,15 +236,15 @@ class VLMReasoningAgent:
         content.append({"type": "text", "text": "\nCurrent 4-directional views:"})
         content.extend(current_views)
 
-        replan_context = self.planner.take_backtrack_context()
         if replan_context is not None:
-            target_id = replan_context["target_waypoint"]
-            anchor = visited_targets[target_id] if 0 <= target_id < len(visited_targets) else {}
-            previous_action = anchor.get('direction_decision', 'unknown')
+            previous_action = replan_context['previous_action']
             content.append({
                 "type": "text",
                 "text": "\nAbandoned path after the previous decision from this waypoint:",
             })
+            if replan_context['omitted_failed_records']:
+                content.append({"type": "text", "text": "{} intermediate records omitted for context budget.".format(
+                    replan_context['omitted_failed_records'])})
             for failed_index, failed_target in enumerate(replan_context["failed_path"]):
                 self._append_target_record(
                     content,
@@ -243,9 +262,15 @@ class VLMReasoningAgent:
                 for i, target in enumerate(visited_targets[:-1]):
                     if 'description' in target:
                         waypoint_list += f"  - Waypoint {i}: {target['description']}\n"
-                prompt = LA_PROMPT_BACKTRACK.format(waypoint_list=waypoint_list)
+                if self.planner_settings.structured:
+                    prompt = LA_PROMPT_STRUCTURED.format(backtrack_options=(
+                        'You may also choose "backtrack to <waypoint_id>" using only these IDs:\n'
+                        + waypoint_list))
+                else:
+                    prompt = LA_PROMPT_BACKTRACK.format(waypoint_list=waypoint_list)
             else:
-                prompt = LA_PROMPT_NO_BACKTRACK
+                prompt = (LA_PROMPT_STRUCTURED.format(backtrack_options='No backtrack target is available.')
+                          if self.planner_settings.structured else LA_PROMPT_NO_BACKTRACK)
             prompt = self._append_todo_guidance(prompt)
 
         logger.info(prompt)
@@ -253,7 +278,7 @@ class VLMReasoningAgent:
         content.append({"type": "text", "text": prompt})
 
         messages = [{"role": "user", "content": content}]
-        temperature = 0.0 if self.planner_settings.structured else 0.7
+        temperature = self.planner_settings.la_temperature
 
         output_text = self.model.generate(
             messages=messages,
@@ -266,14 +291,21 @@ class VLMReasoningAgent:
         logger.info(f"{output_text}")
 
         if self.planner_settings.structured:
+            previous_output = output_text
             def generate_retry(attempt):
+                nonlocal previous_output
                 logger.info("Language planner retry %d.", attempt)
-                return self.model.generate(
-                    messages=messages,
+                repair_messages = messages + [
+                    {"role": "assistant", "content": previous_output[:4096]},
+                    {"role": "user", "content": LA_RETRY_GUIDANCE.format(error=self.planner.last_error)},
+                ]
+                previous_output = self.model.generate(
+                    messages=repair_messages,
                     max_new_tokens=8192,
-                    temperature=0.0,
+                    temperature=temperature,
                     use_la=True,
                 )
+                return previous_output
 
             decision = self.planner.decide(
                 output_text,
@@ -296,15 +328,19 @@ class VLMReasoningAgent:
         json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
 
         # Json parse
-        while not json_match:
+        legacy_retries = 0
+        while not json_match and legacy_retries < self.planner_settings.max_retries:
+            legacy_retries += 1
             output_text = self.model.generate(
                 messages=messages,
                 max_new_tokens=8192,
-                temperature=0.7,
+                temperature=temperature,
                 use_la=True
             )
             logger.info('Retried.')
             json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
+        if not json_match:
+            raise PlannerDecisionError("Legacy LA returned no JSON after bounded retries")
         if json_match:
             try:
                 response_data = json.loads(json_match.group())
@@ -377,7 +413,8 @@ class VLMReasoningAgent:
             if len(visited_targets) > 1:
                 visited_targets_str = f"\n\nPreviously visited targets:\n"
                 for i, target in enumerate(visited_targets[:-1], 0):
-                    visited_targets_str += f"{i}. {target['description']} (Step {target['step']})\n"
+                    visited_targets_str += "{}. {} (Step {})\n".format(
+                        i, target.get('description', 'unresolved waypoint'), target.get('step', '?'))
             else:
                 visited_targets_str = "\n\nNo targets visited yet."
 
@@ -424,25 +461,23 @@ class VLMReasoningAgent:
             logger.info('LLM Output:')
             logger.info("%s", output_text)
 
-            # Try to parse JSON response
-            import json
-            import re
-            json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
-            while not json_match:
-                output_text = self.model.generate(
-                    messages=messages,
-                    max_new_tokens=4096,
-                    temperature=0
-                )
-                logger.info('Retried LLM Output:')
-                logger.info("%s", output_text)
-                json_match = re.search(r'\{.*\}', output_text, re.DOTALL)
-
-            if json_match:
+            # The visual policy uses the same bounded validation in every ablation.
+            for attempt in range(self.planner_settings.max_retries + 1):
                 try:
-                    response_data = json.loads(json_match.group())
-                except:
-                    response_data = {}
+                    response_data = parse_visual_response(output_text, width, height)
+                    break
+                except PlannerDecisionError as error:
+                    if attempt == self.planner_settings.max_retries:
+                        raise
+                    output_text = self.model.generate(
+                        messages=messages + [{"role": "user", "content": (
+                            "Reply rejected ({}). Return one valid JSON object with action NAVIGATE or STOP, "
+                            "a target description, and four in-bounds pixel coordinates bbox_2d. "
+                            "Do not invent a target if it is not visible.".format(error))}],
+                        max_new_tokens=4096, temperature=0,
+                    )
+
+            if response_data:
 
                 # Extract action decision
                 action_decision = response_data.get('action', 'NAVIGATE').upper()
@@ -516,7 +551,7 @@ class VLMReasoningAgent:
                         'reasoning': bbox['reasoning']
                     }
 
-                    if visited_targets is not None:
+                    if visited_targets:
                         visited_targets[-1].update(target_record)
                         # logger.info(f"Added target to history: {bbox['target']}")
                         # logger.info(visited_targets[-1])
@@ -525,36 +560,10 @@ class VLMReasoningAgent:
                 self.visualizer._save_rgb_with_bbox(rgb_image, bbox)
 
                 return bbox
-            else:
-                logger.info("Failed to parse JSON response, using default")
-
-        except Exception as e:
-            logger.info(f"Error in query_llm: {e}")
-
-        # Fallback bbox (center of image)
-        x1_fallback = width // 4
-        y1_fallback = height // 4
-        x2_fallback = 3 * width // 4
-        y2_fallback = 3 * height // 4
-
-        fallback_bbox = {
-            'x': x1_fallback,
-            'y': y1_fallback,
-            'width': x2_fallback - x1_fallback,
-            'height': y2_fallback - y1_fallback,
-            'x1': x1_fallback,
-            'y1': y1_fallback,
-            'x2': x2_fallback,
-            'y2': y2_fallback,
-            'target': 'fallback target',
-            'action': 'NAVIGATE',
-            'reasoning': 'Fallback due to parsing error',
-            'progress': 'Unknown due to error'
-        }
-
-        self.visualizer._save_rgb_with_bbox(rgb_image, fallback_bbox)
-
-        return fallback_bbox
+        except (PlannerDecisionError, ModelAPIError):
+            raise
+        except Exception as error:
+            raise PlannerDecisionError("Visual response processing failed: " + type(error).__name__) from None
 
     def reset(self):
         # self.model.reset_stats()
@@ -617,6 +626,9 @@ class LaViRA(BaseTrainer):
             ),
             max_todo_items=getattr(planner_config, 'MAX_TODO_ITEMS', 12),
             max_retries=getattr(planner_config, 'MAX_RETRIES', 2),
+            strict_decisions=getattr(planner_config, 'STRICT_DECISIONS', False),
+            la_temperature=getattr(planner_config, 'LA_TEMPERATURE', 0.7),
+            max_backtrack_records=getattr(planner_config, 'MAX_BACKTRACK_RECORDS', 8),
         )
 
     def _set_eval_config(self) -> None:
@@ -1111,7 +1123,7 @@ class LaViRA(BaseTrainer):
                         if backtracking_to is not None:
                             self.agent.clear_backtrack_context()
                             backtracking_to = None
-                        if len(self.visited_targets) > 0:
+                        if len(self.visited_targets) > 0 and not self.agent.planner_settings.structured:
                             self.visited_targets.pop()
 
                         # Step 4: Reset
@@ -1129,8 +1141,9 @@ class LaViRA(BaseTrainer):
                     if distance_to_target < self.target_reached_threshold:
                         # logger.info(f"Target reached! Distance: {distance_to_target:.2f}")
 
-                        # Check arrival image
-                        if len(self.visited_targets) > 0:
+                        # Legacy dedup compares departure coordinates and can erase a
+                        # successful replacement route. Structured runs retain transitions.
+                        if len(self.visited_targets) > 0 and not self.agent.planner_settings.structured:
                             dist_calc = lambda target: np.sqrt(
                                 (target['world_coords'][0] - self.visited_targets[-1]['world_coords'][0]) ** 2 + (
                                             target['world_coords'][1] - self.visited_targets[-1]['world_coords'][
@@ -1146,6 +1159,8 @@ class LaViRA(BaseTrainer):
                         navigate_or_not = False
                         target_map_x, target_map_y = None, None
                         target_set_step = None
+                        if backtracking_to is not None:
+                            self.agent.mark_backtrack_arrived(backtracking_to)
                         backtracking_to = None
                         # logger.info("Reset navigation state - target reached.")
 
@@ -1189,13 +1204,15 @@ class LaViRA(BaseTrainer):
                             if self.agent.planner_settings.second_chance_backtrack:
                                 self.agent.set_backtrack_context(
                                     target_waypoint_id,
-                                    self.visited_targets[target_waypoint_id + 1:],
+                                    self.visited_targets[target_waypoint_id:],
+                                    previous_action=self.visited_targets[target_waypoint_id].get('direction_decision', 'unknown'),
                                 )
                             target_map_x, target_map_y = self.visited_targets[target_waypoint_id]['world_coords']
                             self.visited_targets.pop()  # remove unfinished waypoint
                             # (f"Backtracking to waypoint {target_waypoint_id} at ({target_map_x}, {target_map_y})")
                             self.visited_targets = self.visited_targets[:target_waypoint_id + 1]
                             backtracking_to = target_waypoint_id
+                            target_set_step = step
                             going_to_stop = False
                         else:
                             # logger.info("Invalid waypoint ID for backtrack, continuing with navigation")
@@ -1388,28 +1405,50 @@ class LaViRA(BaseTrainer):
             eps_to_eval = min(self.config.EVAL.EPISODE_COUNT, sum(self.envs.number_of_episodes))
 
         self.state_eps = {}
+        self.planner_outcomes = {}
         t1 = time.time()
-        for i in tqdm(range(eps_to_eval)):
-            self.rollout()
-            self.reset()
-
-        self.envs.close()
-
-        logger.info("=== FINAL MODEL USAGE STATISTICS ===")
-        final_stats = self.agent.model.print_usage_stats()
-
         split = self.config.TASK_CONFIG.DATASET.SPLIT
-        fname = os.path.join(self.config.EVAL_CKPT_PATH_DIR,
-                             f"stats_ep_ckpt_{split}_r{self.local_rank}_w{self.world_size}.json"
-                             )
-        with open(fname, "w") as f:
-            json.dump(self.state_eps, f, indent=2)
-
-        stats_fname = os.path.join(self.config.EVAL_CKPT_PATH_DIR,
-                                   f"model_usage_stats_{split}_r{self.local_rank}_w{self.world_size}.json")
-        with open(stats_fname, "w") as f:
-            json.dump(final_stats, f, indent=2)
-        logger.info(f"Model usage statistics saved to: {stats_fname}")
+        try:
+            for i in tqdm(range(eps_to_eval)):
+                status, error = 'covered', ''
+                try:
+                    self.rollout()
+                    if str(self.current_episode_id) not in {str(key) for key in self.state_eps}:
+                        status, error = 'blocked', 'Episode returned without navigation metrics'
+                except (PlannerDecisionError, ModelAPIError) as failure:
+                    # The next rollout resets the environment. Never fabricate STOP or SR=0.
+                    status, error = 'blocked', str(failure)
+                    logger.error("Episode %s blocked: %s", self.current_episode_id, error)
+                except Exception as failure:
+                    status, error = 'blocked', 'Unexpected execution error: ' + type(failure).__name__
+                    raise
+                finally:
+                    episode_id = str(self.current_episode_id)
+                    if episode_id in self.planner_outcomes:
+                        raise RuntimeError("Duplicate episode outcome: " + episode_id)
+                    self.planner_outcomes[episode_id] = {
+                        'status': status, 'error': error,
+                        'planner': self.agent.planner.snapshot(),
+                    }
+                    outcome_file = os.path.join(self.config.EVAL_CKPT_PATH_DIR,
+                        f"planner_outcomes_{split}_r{self.local_rank}_w{self.world_size}.json")
+                    with open(outcome_file, 'w') as handle:
+                        json.dump(self.planner_outcomes, handle, indent=2)
+                    self.reset()
+        finally:
+            self.envs.close()
+            final_stats = self.agent.model.print_usage_stats()
+            fname = os.path.join(self.config.EVAL_CKPT_PATH_DIR,
+                f"stats_ep_ckpt_{split}_r{self.local_rank}_w{self.world_size}.json")
+            with open(fname, 'w') as handle:
+                json.dump(self.state_eps, handle, indent=2)
+            stats_fname = os.path.join(self.config.EVAL_CKPT_PATH_DIR,
+                f"model_usage_stats_{split}_r{self.local_rank}_w{self.world_size}.json")
+            with open(stats_fname, 'w') as handle:
+                json.dump(final_stats, handle, indent=2)
+        failures = sum(item['status'] != 'covered' for item in self.planner_outcomes.values())
+        if failures:
+            raise PlannerDecisionError("{} episode(s) blocked; see planner_outcomes diagnostics".format(failures))
 
         t2 = time.time()
         logger.info(f"time: {t2 - t1}s")

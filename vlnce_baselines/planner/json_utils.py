@@ -2,6 +2,9 @@
 
 import json
 
+MAX_REPLY_CHARS = 131072
+MAX_JSON_DEPTH = 64
+
 
 class JsonObjectError(ValueError):
     """Raised when a reply is missing an unambiguous valid JSON object."""
@@ -16,13 +19,19 @@ def _unique_object(pairs):
     return result
 
 
+def _reject_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
 def decode_json_object(text):
     """Return the single top-level JSON object contained in *text*."""
     if not isinstance(text, str) or not text.strip():
         raise JsonObjectError("empty reply")
 
+    if len(text) > MAX_REPLY_CHARS:
+        raise JsonObjectError("reply too large")
     fragments = []
-    depth = 0
+    stack = []
     start = None
     in_string = False
     escaped = False
@@ -35,24 +44,33 @@ def decode_json_object(text):
             elif char == '"':
                 in_string = False
             continue
-        if char == '"':
+        # Quotes in surrounding prose must not hide the actual JSON object.
+        if char == '"' and stack:
             in_string = True
-        elif char == "{":
-            if depth == 0:
+        elif char in "{[":
+            if not stack:
                 start = index
-            depth += 1
-        elif char == "}" and depth:
-            depth -= 1
-            if depth == 0 and start is not None:
+            stack.append(char)
+            if len(stack) > MAX_JSON_DEPTH:
+                raise JsonObjectError("JSON nesting too deep")
+        elif char in "}]":
+            if not stack or stack.pop() != {"}": "{", "]": "["}[char]:
+                raise JsonObjectError("unmatched JSON delimiter")
+            if not stack and start is not None:
                 fragments.append(text[start:index + 1])
                 start = None
 
+    if stack or in_string:
+        raise JsonObjectError("incomplete JSON object")
     if not fragments:
         raise JsonObjectError("no complete JSON object")
     if len(fragments) != 1:
         raise JsonObjectError("multiple JSON objects")
     try:
-        value = json.loads(fragments[0], object_pairs_hook=_unique_object)
+        value = json.loads(
+            fragments[0], object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
     except (ValueError, RecursionError):
         raise JsonObjectError("invalid JSON object") from None
     if not isinstance(value, dict):

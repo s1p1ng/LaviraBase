@@ -10,12 +10,15 @@ from .json_utils import JsonObjectError, decode_json_object
 
 
 DEFAULT_MAX_TODO_ITEMS = 12
+MAX_CONTENT_CHARS = 512
+MAX_RESULT_CHARS = 1024
 
 
-def clean_text(value):
+def clean_text(value, max_chars=4096):
     if not isinstance(value, str):
         return ""
-    return " ".join(value.split())
+    value = " ".join(value.split())
+    return value if len(value) <= max_chars else ""
 
 
 def pending(content):
@@ -61,7 +64,7 @@ def parse_initial_plan(text, instruction, max_items=DEFAULT_MAX_TODO_ITEMS):
     for item in todos:
         if not isinstance(item, dict):
             continue
-        content = clean_text(item.get("content"))
+        content = clean_text(item.get("content"), MAX_CONTENT_CHARS)
         if not content or content.casefold() in {"none", "null"}:
             continue
         tasks.append(pending(content))
@@ -79,10 +82,10 @@ def apply_todo_updates(tasks, updates, max_items=DEFAULT_MAX_TODO_ITEMS):
     for item in tasks if isinstance(tasks, list) else []:
         if not isinstance(item, dict):
             continue
-        content = clean_text(item.get("content"))
+        content = clean_text(item.get("content"), MAX_CONTENT_CHARS)
         if not content:
             continue
-        result = clean_text(item.get("result"))
+        result = clean_text(item.get("result"), MAX_RESULT_CHARS)
         if item.get("status") == "completed" and result:
             state.append({"content": content, "status": "completed", "result": result})
         else:
@@ -100,7 +103,7 @@ def apply_todo_updates(tasks, updates, max_items=DEFAULT_MAX_TODO_ITEMS):
         if op in ("add", "insert"):
             if len(state) >= max_items:
                 continue
-            content = clean_text(update.get("content"))
+            content = clean_text(update.get("content"), MAX_CONTENT_CHARS)
             if not content:
                 continue
             index = update.get("index")
@@ -108,29 +111,21 @@ def apply_todo_updates(tasks, updates, max_items=DEFAULT_MAX_TODO_ITEMS):
                 index = len(state)
             if type(index) is not int or not 0 <= index <= len(state):
                 continue
-            result = clean_text(update.get("result"))
-            status = (
-                "completed"
-                if update.get("status") == "completed" and result
-                else "pending"
-            )
-            state.insert(index, {
-                "content": content,
-                "status": status,
-                "result": result if status == "completed" else "",
-            })
+            # New goals must be observed on a subsequent update, never born done.
+            state.insert(index, pending(content))
             continue
 
         index = update.get("index")
         if type(index) is not int or not 0 <= index < len(state):
             continue
         if op == "remove":
-            state.pop(index)
+            if state[index]["status"] == "pending":
+                state.pop(index)
             continue
         if op == "rewrite":
             if state[index]["status"] != "pending":
                 continue
-            content = clean_text(update.get("content"))
+            content = clean_text(update.get("content"), MAX_CONTENT_CHARS)
             if content:
                 state[index] = pending(content)
             continue
@@ -138,7 +133,7 @@ def apply_todo_updates(tasks, updates, max_items=DEFAULT_MAX_TODO_ITEMS):
             continue
 
         status = update.get("status")
-        result = clean_text(update.get("result"))
+        result = clean_text(update.get("result"), MAX_RESULT_CHARS)
         if status == "completed":
             if result:
                 state[index] = {
@@ -146,9 +141,7 @@ def apply_todo_updates(tasks, updates, max_items=DEFAULT_MAX_TODO_ITEMS):
                     "status": "completed",
                     "result": result,
                 }
-            else:
-                # A completion claim without concrete observation is rolled back.
-                state[index] = pending(state[index]["content"])
+            # Reject invalid claims without destroying earlier accepted evidence.
         elif status == "pending":
             state[index] = pending(state[index]["content"])
         elif result and state[index]["status"] == "completed":

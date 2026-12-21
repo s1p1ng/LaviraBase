@@ -107,12 +107,15 @@ Before selecting the action, review the plan against the observations and includ
   {{"op": "rewrite", "index": 0, "content": "<refined subgoal>"}}
 - Add a newly discovered subgoal:
   {{"op": "add", "content": "<new subgoal>", "status": "pending"}}
-- Insert or remove an item:
+- Insert a pending item or remove a pending item (completed evidence is retained):
   {{"op": "insert", "index": 0, "content": "<subgoal>"}}
   {{"op": "remove", "index": 0}}
 
 Use [] when no edit is needed. A completion without a concrete result will be
 rejected. TODO status never overrides the instruction when choosing the action.
+Indices are zero-based and each edit uses the list produced by preceding edits.
+New items always start pending. Keep content under 512 characters and results
+under 1024 characters. These are model-reported observations, not independent verification.
 """
 
 
@@ -139,6 +142,33 @@ Response format (JSON):
 {{
     "progress_analysis": "<what the failed path teaches us>",
     "reasoning": "<why the new direction is preferable>",
-    "action": "navigate to forward|left|right|behind"
+    "action": "navigate to left"
 }}
+
+The action must be exactly "navigate to forward", "navigate to left",
+"navigate to right", or "navigate to behind". Return ONLY valid JSON.
+"""
+
+
+# The original prompt templates above remain available for the legacy baseline.
+LA_PROMPT_STRUCTURED = """Use the navigation instruction, history and current
+four-directional views to choose exactly one high-level action.
+
+Valid navigation actions are "navigate to forward", "navigate to left",
+"navigate to right", and "navigate to behind".
+{backtrack_options}
+Choose only from these actions. STOP is handled by the separate visual policy.
+Do not infer traversability merely from a direction name; use the actual views.
+
+Return ONLY one valid JSON object, with no trailing commas or alternatives:
+{{
+    "progress_analysis": "<observed progress>",
+    "reasoning": "<why this action helps>",
+    "action": "navigate to forward"
+}}
+"""
+
+LA_RETRY_GUIDANCE = """The previous reply was rejected ({error}). Return one valid
+JSON object using the schema and allowed actions in the task above. Do not
+invent a waypoint, STOP action, or observations. No markdown or trailing commas.
 """

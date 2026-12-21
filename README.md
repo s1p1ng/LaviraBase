@@ -230,6 +230,11 @@ second-chance backtrack replanning while keeping both features disabled by
 default. See [`vlnce_baselines/planner/README.md`](vlnce_baselines/planner/README.md)
 for the ablation switches, responsibility boundary, and offline tests.
 
+For the locally reviewed planner revision, start with
+[`docs/IMPLEMENTATION_REVIEW_zh.md`](docs/IMPLEMENTATION_REVIEW_zh.md) and
+[`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md). Offline verification does not imply
+that Habitat navigation performance has been evaluated.
+
 ## Simple Visualization
 Set in[`lavira_main.py` Line 463](https://github.com/NJU-R-L-Group-Embodied-Lab/lavira-code/blob/main/vlnce_baselines/lavira_main.py#L463)：
 

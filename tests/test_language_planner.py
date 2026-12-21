@@ -290,6 +290,8 @@ class PlannerRuntimeTests(unittest.TestCase):
         runtime = PlannerRuntime(PlannerSettings(second_chance_backtrack=True))
         failed = [{"step": 20, "description": "wrong door"}]
         self.assertTrue(runtime.set_backtrack_context(1, failed))
+        self.assertIsNone(runtime.take_backtrack_context())
+        self.assertTrue(runtime.mark_backtrack_arrived(1))
         self.assertEqual(runtime.take_backtrack_context()["target_waypoint"], 1)
         self.assertIsNone(runtime.take_backtrack_context())
 

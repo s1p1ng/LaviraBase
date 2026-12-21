@@ -14,6 +14,10 @@ _NAVIGATE_RE = re.compile(
 _BACKTRACK_RE = re.compile(r"^backtrack\s+to\s+(?:waypoint\s*)?(\d+)$")
 
 
+class PlannerDecisionError(RuntimeError):
+    """No executable decision was obtained; the episode must not move blindly."""
+
+
 @dataclass(frozen=True)
 class PlanDecision:
     action: str
@@ -30,6 +34,8 @@ class PlanDecision:
         return not self.error
 
     def to_dict(self):
+        if not self.valid:
+            raise PlannerDecisionError("Language planner rejected decision: " + self.error)
         if self.action == "BACKTRACK":
             return {
                 "action": "BACKTRACK",
@@ -46,9 +52,13 @@ class PlanDecision:
 
 
 def _directions(allowed):
-    values = {value.lower() for value in (allowed or ()) if isinstance(value, str)}
+    if allowed is None:
+        return DIRECTIONS
+    if isinstance(allowed, str):
+        raise ValueError("allowed_directions must be an iterable of direction names")
+    values = {value.strip().lower() for value in allowed if isinstance(value, str)}
     selected = tuple(value for value in DIRECTIONS if value in values)
-    return selected or DIRECTIONS
+    return selected
 
 
 def _text(value):
@@ -57,12 +67,12 @@ def _text(value):
 
 def _fallback(reason, allowed):
     directions = _directions(allowed)
-    direction = "forward" if "forward" in directions else directions[0]
+    direction = "forward" if "forward" in directions else next(iter(directions), "")
     return PlanDecision(
         action="NAVIGATE",
         direction=direction,
         progress_analysis="Language-planner output rejected",
-        reasoning="Safe fallback: " + reason,
+        reasoning="Non-executable diagnostic candidate: " + reason,
         error=reason,
         retryable=True,
     )
@@ -77,12 +87,12 @@ def parse_navigation_decision(
     """Validate one LA reply and return a baseline-compatible decision."""
     if type(max_todo_items) is not int or max_todo_items < 1:
         raise ValueError("max_todo_items must be a positive integer")
+    directions = _directions(allowed_directions)
     try:
         reply = decode_json_object(text)
     except JsonObjectError:
-        return _fallback("invalid_json", allowed_directions)
+        return _fallback("invalid_json", directions)
 
-    directions = _directions(allowed_directions)
     raw_action = reply.get("action")
     if not isinstance(raw_action, str):
         return _fallback("invalid_action", directions)
@@ -97,9 +107,10 @@ def parse_navigation_decision(
         if direction not in directions:
             return _fallback("direction_not_allowed", directions)
     elif backtrack_match:
-        waypoint = int(backtrack_match.group(1))
-        valid_ids = {value for value in backtrack_ids if type(value) is int}
-        if waypoint not in valid_ids:
+        # Compare bounded known IDs instead of converting untrusted giant integers.
+        valid_ids = {str(value): value for value in backtrack_ids if type(value) is int and value >= 0}
+        waypoint = valid_ids.get(backtrack_match.group(1).lstrip("0") or "0")
+        if waypoint is None:
             return _fallback("backtrack_not_allowed", directions)
         return PlanDecision(
             action="BACKTRACK",
